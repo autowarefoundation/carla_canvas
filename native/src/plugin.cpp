@@ -44,7 +44,7 @@ namespace rpc = carla_canvas::v1;  // not "pb": protobuf 30+ has a ::pb namespac
 namespace carla_canvas {
 namespace {
 
-constexpr uint32_t kProtocolVersion = 2;
+constexpr uint32_t kProtocolVersion = 3;
 
 thread_local std::string tl_error;
 
@@ -351,10 +351,13 @@ class Plugin {
 
   // World.tick() returned `frame`: render it before the program's dispatch
   // (unless the worker already did; a frame whose render failed is retried
-  // here, so the failure reaches tick()).
+  // here, so the failure reaches tick()). Also with no sensor of its own: the
+  // frame's Render carries ros_sensors, so the tick holds until every sensor
+  // with ROS output due in the frame is rendered, another program's included
+  // (one that does not tick renders only asynchronously otherwise).
   void ticked(tsc_world_t *world, uint64_t frame) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (!active()) return;
+    connect();
     uint64_t episode = 0;
     api_.check(api_.tsc_world_get_id(world, &episode), "World.id");
     if (rendered(episode, frame)) return;
@@ -591,10 +594,10 @@ class Plugin {
       r->set_deliver(sensor.listening);
       due.push_back(&sensor);
     }
-    if (request.sensors_size() == 0) {
-      last_frame_ = ts.frame;
-      return;
-    }
+    // Sent even with none of this program's sensors due: the renderer also
+    // renders the ROS sensors due in this frame (another program's included),
+    // each once per frame.
+    request.set_ros_sensors(true);
 
     auto *snap = request.mutable_snapshot();
     snap->set_id(snapshot_id);

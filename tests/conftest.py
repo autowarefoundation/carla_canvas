@@ -27,9 +27,9 @@ def actor(actor_id, type_id, parent_id=0, extent=(0, 0, 0), **attributes) -> pb.
 
 
 def snapshot_request(frame, actors: dict[int, Transform], new=(), removed=(), sensors=(),
-                     delta=0.05) -> pb.RenderRequest:
+                     delta=0.05, episode=1) -> pb.RenderRequest:
     r = pb.RenderRequest()
-    r.snapshot.id = 1
+    r.snapshot.id = episode  # the episode the snapshot is of
     r.snapshot.timestamp.frame = frame
     r.snapshot.timestamp.elapsed_seconds = frame * delta
     r.snapshot.timestamp.delta_seconds = delta

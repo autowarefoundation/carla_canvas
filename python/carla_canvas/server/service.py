@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import logging
 import threading
+from concurrent import futures
 from dataclasses import dataclass
 
 import grpc
@@ -28,7 +29,7 @@ from ..sensors import CAMERA_TYPES, CameraSpec, LidarSpec
 from ..v1 import renderer_pb2 as pb
 from ..v1 import renderer_pb2_grpc as pb_grpc
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 log = logging.getLogger("carla_canvas")
 
 
@@ -56,20 +57,26 @@ class RenderError(Exception):
 
 
 def _rpc(method):
-    """One call at a time (the scene is shared); errors become gRPC statuses."""
+    """One call at a time, on the renderer's own thread: the scene is shared, and a
+    renderer's GPU contexts (OpenGL / EGL, ...) belong to the thread that made them,
+    whichever client calls (several programs can render through one service). Errors
+    become gRPC statuses."""
+
+    def locked(self, request):
+        with self._lock:
+            return method(self, request)
 
     @functools.wraps(method)
     def wrapper(self, request, context):
-        with self._lock:
-            try:
-                return method(self, request)
-            except RenderError as e:
-                context.abort(e.code, str(e))
-            except (KeyError, ValueError) as e:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
-            except Exception as e:  # noqa: BLE001 - reported to the client
-                log.exception("renderer failure")
-                context.abort(grpc.StatusCode.INTERNAL, f"{type(e).__name__}: {e}")
+        try:
+            return self._renderer_thread.submit(locked, self, request).result()
+        except RenderError as e:
+            context.abort(e.code, str(e))
+        except (KeyError, ValueError) as e:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
+        except Exception as e:  # noqa: BLE001 - reported to the client
+            log.exception("renderer failure")
+            context.abort(grpc.StatusCode.INTERNAL, f"{type(e).__name__}: {e}")
 
     return wrapper
 
@@ -83,7 +90,11 @@ class RendererService(pb_grpc.RendererServicer):
         self.scene = Scene()
         self.sensors: dict[int, SensorRuntime] = {}
         self.world_loaded = False
+        self.newest_frame = -1  # of the episode: frames only move forward, whichever client sends them
+        self.present: set[int] = set()  # the actors in that frame's snapshot
         self._lock = threading.Lock()
+        self._renderer_thread = futures.ThreadPoolExecutor(max_workers=1,
+                                                           thread_name_prefix="carla_canvas-renderer")
 
     def sensor_types(self) -> list[str]:
         outputs = self.renderer.camera_outputs
@@ -119,6 +130,8 @@ class RendererService(pb_grpc.RendererServicer):
                                            request.opendrive))
         self.scene.reset(request.map_name, request.episode_id)
         self.sensors.clear()
+        self.newest_frame = -1
+        self.present = set()
         self.world_loaded = True
         log.info("world %s (episode %d)", request.map_name, request.episode_id)
         return pb.LoadWorldResponse()
@@ -173,25 +186,83 @@ class RendererService(pb_grpc.RendererServicer):
     def render(self, request) -> pb.RenderResponse:
         if not self.world_loaded:
             raise RenderError(grpc.StatusCode.FAILED_PRECONDITION, "LoadWorld first")
-        self.scene.apply(request)
+        if request.snapshot.id != self.scene.episode_id:
+            # A late call of another episode, or a renderer another client moved to another
+            # episode: nothing is touched, and the client loads its world again.
+            raise RenderError(grpc.StatusCode.FAILED_PRECONDITION,
+                              f"the renderer has episode {self.scene.episode_id} loaded, not "
+                              f"{request.snapshot.id} (LoadWorld first)")
+        frame = request.snapshot.timestamp.frame
+        stale = frame < self.newest_frame
+        if stale:
+            # An older frame than one rendered already: another client's asynchronous call
+            # that came after the ticking client's. The scene does not go back (a renderer
+            # with state, such as a world model, would see time run backwards); the actors
+            # it brings are kept, and its sensors are served at the scene's frame below.
+            self._apply_actor_changes(request)
+        else:
+            self.newest_frame = frame
+            self.present = {a.id for a in request.snapshot.actors}
+            self.scene.apply(request)
         response = pb.RenderResponse()
-        for r in request.sensors:
-            sensor = self._sensor(r.sensor_id)
+        wanted = [(r.sensor_id, r.deliver) for r in request.sensors]
+        if request.ros_sensors:
+            # the other ROS sensors due in this frame (another client's, which may not tick)
+            asked = {sensor_id for sensor_id, _ in wanted}
+            wanted += [(sensor_id, False) for sensor_id in self._ros_sensors_due() if sensor_id not in asked]
+        for sensor_id, deliver in wanted:
+            sensor = self._sensor(sensor_id)
             last = sensor.last
-            if last is not None and (last.frame, last.timestamp) == (self.scene.frame,
-                                                                     self.scene.elapsed_seconds):
-                # a retried frame (after a failure or a client deadline): the
-                # same measurement, published once
-                if r.deliver:
+            if stale and sensor_id not in self.present:
+                # gone from the newest frame (its state may linger): not rendered again
+                if deliver and last is not None:
+                    response.measurements.add().CopyFrom(last)
+                continue
+            if last is not None and ((last.frame, last.timestamp) == (self.scene.frame,
+                                                                      self.scene.elapsed_seconds)
+                                     or not self._due(sensor)):
+                # a retried frame (after a failure or a client deadline), one another
+                # client's call rendered already, or one before the sensor's sensor_tick
+                # elapsed since its last measurement (another client's call rendered it):
+                # the latest measurement, published once
+                if deliver:
                     response.measurements.add().CopyFrom(last)
                 continue
             # built in place: a measurement holds a whole image
-            data = response.measurements.add() if r.deliver else pb.SensorData()
+            data = response.measurements.add() if deliver else pb.SensorData()
             self.render_sensor(sensor, data)
             sensor.last = data
             if self.ros is not None and self.ros.is_enabled(sensor.info.id):
                 self.ros.publish(self.scene, sensor.info, data)
         return response
+
+    def _apply_actor_changes(self, request) -> None:
+        for a in request.new_actors:
+            self.scene.add_actor(ActorInfo.from_proto(a))
+        for actor_id in request.removed_actors:
+            self.scene.actors.pop(actor_id, None)
+            self.scene.states.pop(actor_id, None)
+
+    def _due(self, sensor: SensorRuntime) -> bool:
+        """Every frame unless the sensor's sensor_tick has not elapsed since its last
+        measurement (the plugin's rule, applied here too: another client's call may have
+        rendered the sensor since)."""
+        if sensor.last is None:
+            return True
+        try:
+            tick = max(0.0, float(sensor.info.attributes.get("sensor_tick", 0.0) or 0.0))
+        except ValueError:
+            tick = 0.0
+        return tick <= 0.0 or self.scene.elapsed_seconds - sensor.last.timestamp + 1e-9 >= tick
+
+    def _ros_sensors_due(self) -> list[int]:
+        """The sensors with ROS 2 output on that are in the newest frame's snapshot and due.
+        By the snapshot, not the scene's states, which keep an actor until a client removes
+        it: one that ticks may never have known a sensor that vanished before it joined."""
+        if self.ros is None:
+            return []
+        return [sensor_id for sensor_id, sensor in self.sensors.items()
+                if self.ros.is_enabled(sensor_id) and sensor_id in self.present and self._due(sensor)]
 
     def render_sensor(self, sensor: SensorRuntime, data: pb.SensorData) -> None:
         scene = self.scene
