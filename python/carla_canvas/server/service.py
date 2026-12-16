@@ -91,6 +91,7 @@ class RendererService(pb_grpc.RendererServicer):
         self.sensors: dict[int, SensorRuntime] = {}
         self.world_loaded = False
         self.newest_frame = -1  # of the episode: frames only move forward, whichever client sends them
+        self.present: set[int] = set()  # the actors in that frame's snapshot
         self._lock = threading.Lock()
         self._renderer_thread = futures.ThreadPoolExecutor(max_workers=1,
                                                            thread_name_prefix="carla_canvas-renderer")
@@ -130,6 +131,7 @@ class RendererService(pb_grpc.RendererServicer):
         self.scene.reset(request.map_name, request.episode_id)
         self.sensors.clear()
         self.newest_frame = -1
+        self.present = set()
         self.world_loaded = True
         log.info("world %s (episode %d)", request.map_name, request.episode_id)
         return pb.LoadWorldResponse()
@@ -199,6 +201,7 @@ class RendererService(pb_grpc.RendererServicer):
             self._apply_actor_changes(request)
         else:
             self.newest_frame = frame
+            self.present = {a.id for a in request.snapshot.actors}
             self.scene.apply(request)
         response = pb.RenderResponse()
         wanted = [(r.sensor_id, r.deliver) for r in request.sensors]
@@ -247,11 +250,13 @@ class RendererService(pb_grpc.RendererServicer):
         return tick <= 0.0 or self.scene.elapsed_seconds - sensor.last.timestamp + 1e-9 >= tick
 
     def _ros_sensors_due(self) -> list[int]:
-        """The sensors with ROS 2 output on that are in this frame's snapshot and due."""
+        """The sensors with ROS 2 output on that are in the newest frame's snapshot and due.
+        By the snapshot, not the scene's states, which keep an actor until a client removes
+        it: one that ticks may never have known a sensor that vanished before it joined."""
         if self.ros is None:
             return []
         return [sensor_id for sensor_id, sensor in self.sensors.items()
-                if self.ros.is_enabled(sensor_id) and sensor_id in self.scene.states and self._due(sensor)]
+                if self.ros.is_enabled(sensor_id) and sensor_id in self.present and self._due(sensor)]
 
     def render_sensor(self, sensor: SensorRuntime, data: pb.SensorData) -> None:
         scene = self.scene

@@ -270,6 +270,20 @@ def test_another_episodes_frame_is_refused(make_server):
     assert service.newest_frame == 1 and service.scene.frame == 1
 
 
+def test_a_sensor_gone_from_the_snapshot_is_not_rendered_for_ros(make_server):
+    """A ticking client that never knew the sensor sends no removal for it: the sensor is
+    left out once it is not in the snapshot, though the scene still holds its state."""
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    setup_world(stub)
+    stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=True))
+    stub.Render(_ros_frame(1, new=new_actors()))
+    gone = {k: v for k, v in poses().items() if k != CAMERA}
+    r = snapshot_request(2, gone, episode=EPISODE)
+    r.ros_sensors = True
+    stub.Render(r)
+    assert len(service.ros.transport.messages["/carla/hero/front/image"]) == 1
+
+
 def test_a_late_listener_still_gets_its_sensor_rendered(make_server):
     """The ticking client's frames reach the service first every time; the owner listens to
     a sensor without ROS output (only it asks for it): it is rendered at the scene's frame."""
