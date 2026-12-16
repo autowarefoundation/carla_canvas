@@ -12,15 +12,24 @@ For a sensor with ROS enabled (``sensor.enable_for_ros()``):
   ``semantic_segmentation``, ``instance_segmentation``, ``ray_cast``,
   ``ray_cast_semantic``; ``<prefix>__`` is that placeholder too;
 * topic base: ``/carla/[<parent name>/...]<name>`` (ancestors with a name
-  other than the sensor's, as ROS2::BuildParentChain); frame_id: the name;
+  other than the sensor's, as ROS2::BuildParentChain), or CARLA 1.0's
+  ``ros_topic_name`` attribute in its place (ROS2::BuildBaseTopicName; unset
+  when it is the blueprint id, its default); frame_id: CARLA 1.0's
+  ``ros_frame_id`` attribute, else the name;
 * cameras: ``<base>/image`` (sensor_msgs/Image, ``bgra8``) and
   ``<base>/camera_info`` (plumb_bob, no distortion, fx = fy = width / (2
   tan(fov / 2)), principal point at the center);
-* LiDARs: ``<base>/point_cloud`` (sensor_msgs/PointCloud2; x, y, z, intensity
-  float32, or x, y, z, cos_inc_angle float32 + object_idx, object_tag uint32;
-  y negated into ROS's right-handed frame; height 1, is_dense false);
+* LiDARs: ``<base>/point_cloud``, or ``<base>`` itself when ``ros_topic_name``
+  set it (sensor_msgs/PointCloud2; x, y, z, intensity float32, or x, y, z,
+  cos_inc_angle float32 + object_idx, object_tag uint32; y negated into ROS's
+  right-handed frame; height 1, is_dense false). A ray-cast LiDAR of a CARLA
+  1.0 server (its blueprint has ``azimuth_direction``) with two channels or
+  more is in Autoware's PointXYZIRCAEDT layout instead, as that server
+  publishes it (CarlaLidarPublisher's extended path): see
+  :func:`extended_point_cloud`;
 * ``/tf``: the sensor's transform in its parent's frame (``map`` when the
-  parent has no ROS name), y and the rotation converted as CARLA does;
+  parent has no ROS name), y and the rotation converted as CARLA does; not
+  for a sensor whose CARLA 1.0 ``ros_publish_tf`` attribute is false;
 * ``/clock``: the simulation time, once per frame.
 
 Stamps are the simulation time (elapsed_seconds).
@@ -43,6 +52,21 @@ from .transports import Transport
 LIDAR_FIELDS = [m.PointField("x", 0, m.PointField.FLOAT32), m.PointField("y", 4, m.PointField.FLOAT32),
                 m.PointField("z", 8, m.PointField.FLOAT32),
                 m.PointField("intensity", 12, m.PointField.FLOAT32)]
+# Autoware's PointXYZIRCAEDT (CARLA 1.0's kLidarFieldsEx, PointCloudFieldsLayout.h): 32 bytes
+EXTENDED_LIDAR_DTYPE = np.dtype({
+    "names": ["x", "y", "z", "intensity", "return_type", "channel", "azimuth", "elevation",
+              "distance", "time_stamp"],
+    "formats": ["<f4", "<f4", "<f4", "u1", "u1", "<u2", "<f4", "<f4", "<f4", "<u4"],
+    "offsets": [0, 4, 8, 12, 13, 14, 16, 20, 24, 28], "itemsize": 32})
+EXTENDED_LIDAR_FIELDS = [
+    m.PointField("x", 0, m.PointField.FLOAT32), m.PointField("y", 4, m.PointField.FLOAT32),
+    m.PointField("z", 8, m.PointField.FLOAT32), m.PointField("intensity", 12, m.PointField.UINT8),
+    m.PointField("return_type", 13, m.PointField.UINT8),
+    m.PointField("channel", 14, m.PointField.UINT16),
+    m.PointField("azimuth", 16, m.PointField.FLOAT32),
+    m.PointField("elevation", 20, m.PointField.FLOAT32),
+    m.PointField("distance", 24, m.PointField.FLOAT32),
+    m.PointField("time_stamp", 28, m.PointField.UINT32)]
 SEMANTIC_LIDAR_FIELDS = [
     m.PointField("x", 0, m.PointField.FLOAT32), m.PointField("y", 4, m.PointField.FLOAT32),
     m.PointField("z", 8, m.PointField.FLOAT32), m.PointField("cos_inc_angle", 12, m.PointField.FLOAT32),
@@ -84,6 +108,20 @@ def parent_chain(scene: Scene, actor: ActorInfo) -> str:
     own = ros_name(actor)
     names = [resolved_ros_name(scene.actors.get(p)) for p in scene.ancestors(actor.id)]
     return "/".join(reversed([n for n in names if n and n != own]))
+
+
+def topic_override(actor: ActorInfo) -> str:
+    """CARLA 1.0's ``ros_topic_name`` as the topic base it gives ("" when it is
+    not set: empty, or the blueprint id, its default), with the leading "/"
+    ROS2::BuildBaseTopicName adds."""
+    name = actor.attributes.get("ros_topic_name", "")
+    if not name or name == actor.type_id:
+        return ""
+    return name if name.startswith("/") else "/" + name
+
+
+def _is_true(value: str) -> bool:
+    return value.strip().lower() not in ("false", "0", "no", "off")
 
 
 def carla_to_ros_transform(location, rotation) -> m.TransformMsg:
@@ -128,11 +166,106 @@ def point_cloud(header: m.Header, raw: bytes, semantic: bool) -> m.PointCloud2:
                          is_dense=False)
 
 
+def uses_extended_lidar(sensor: ActorInfo, channels: int) -> bool:
+    """Whether CARLA publishes this LiDAR in the extended layout: a CARLA 1.0
+    server (whose ray-cast LiDAR blueprints carry the extended layout's
+    ``azimuth_direction``) routes every ray-cast LiDAR with two channels or
+    more there (ROS2::ProcessDataFromLidar)."""
+    return (sensor.type_id == "sensor.lidar.ray_cast" and "azimuth_direction" in sensor.attributes
+            and channels >= 2)
+
+
+def _float_attribute(sensor: ActorInfo, key: str, default: float) -> float:
+    try:
+        return float(sensor.attributes.get(key, default))
+    except ValueError:
+        return default
+
+
+def azimuth_range(sensor: ActorInfo) -> tuple[bool, np.float32, np.float32]:
+    """(clockwise, start, end) in radians from the ``azimuth_direction``,
+    ``azimuth_range_start`` and ``azimuth_range_end`` attributes (degrees),
+    with CARLA's defaults (counter-clockwise, [-180, 180]) for an invalid
+    direction or a range that is not 360 degrees wide
+    (UActorBlueprintFunctionLibrary::SetLidar, LidarAzimuthRange::FromDegrees)."""
+    clockwise = sensor.attributes.get("azimuth_direction", "counterclockwise") == "clockwise"
+    start = _float_attribute(sensor, "azimuth_range_start", -180.0)
+    end = _float_attribute(sensor, "azimuth_range_end", 180.0)
+    if abs((end - start) - 360.0) > 1e-3:
+        start, end = -180.0, 180.0
+    return clockwise, np.float32(start * math.pi / 180.0), np.float32(end * math.pi / 180.0)
+
+
+def lidar_azimuth(x: np.ndarray, y: np.ndarray, clockwise: bool, start: np.float32,
+                  end: np.float32) -> np.ndarray:
+    """ComputeLidarAzimuth over ROS-frame x, y: atan2, wrapped into [start, end)
+    only where it falls outside."""
+    two_pi = np.float32(2.0 * math.pi)
+    azimuth = np.arctan2(-y if clockwise else y, x).astype(np.float32)
+    outside = (azimuth < start) | (azimuth > end)
+    wrapped = (start + np.fmod(azimuth - start, two_pi)).astype(np.float32)
+    wrapped = np.where(wrapped < start, wrapped + two_pi, wrapped).astype(np.float32)
+    wrapped = np.where(wrapped >= end, start, wrapped).astype(np.float32)
+    return np.where(outside, wrapped, azimuth).astype(np.float32)
+
+
+def extended_point_cloud(header: m.Header, raw: bytes, points_per_channel, channels: int,
+                         upper_fov: float, lower_fov: float, clockwise: bool = False,
+                         azimuth_start: float = -math.pi,
+                         azimuth_end: float = math.pi) -> m.PointCloud2:
+    """CARLA 1.0's extended LiDAR message (CarlaLidarPublisher::ExpandPoints):
+    y negated; intensity in [0, 1] scaled to a uint8; return_type 0; the
+    channel from the per-channel point counts (points are channel-major) and
+    its elevation, uniformly spaced from ``upper_fov`` (channel 0) to
+    ``lower_fov``; distance and azimuth from the mirrored point; time_stamp 0
+    (every ray of a scan is cast at the same instant)."""
+    n = len(raw) // 16
+    pts = np.frombuffer(raw, "<f4", n * 4).reshape(n, 4)
+    out = np.zeros(n, EXTENDED_LIDAR_DTYPE)
+    x, y, z = pts[:, 0], -pts[:, 1], pts[:, 2]
+    out["x"], out["y"], out["z"] = x, y, z
+    out["intensity"] = (np.clip(pts[:, 3], 0.0, 1.0) * np.float32(255.0)
+                        + np.float32(0.5)).astype(np.uint8)
+    out["distance"] = np.sqrt(x * x + y * y + z * z)
+    out["azimuth"] = lidar_azimuth(x, y, clockwise, np.float32(azimuth_start),
+                                   np.float32(azimuth_end))
+    counts = np.asarray(list(points_per_channel), dtype=np.int64)
+    channel = np.repeat(np.arange(len(counts)), counts)[:n]
+    upper = np.float32(upper_fov) * np.float32(math.pi) / np.float32(180.0)
+    lower = np.float32(lower_fov) * np.float32(math.pi) / np.float32(180.0)
+    step = (upper - lower) / np.float32(max(channels - 1, 1))
+    vertical = (upper - np.arange(channels, dtype=np.float32) * step).astype(np.float32)
+    elevation = np.zeros(len(channel), np.float32)
+    known = channel < channels
+    elevation[known] = vertical[channel[known]]
+    out["channel"][: len(channel)] = channel
+    out["elevation"][: len(channel)] = elevation
+    return m.PointCloud2(header=header, height=1, width=n, fields=EXTENDED_LIDAR_FIELDS,
+                         is_bigendian=False, point_step=EXTENDED_LIDAR_DTYPE.itemsize,
+                         row_step=n * EXTENDED_LIDAR_DTYPE.itemsize, data=out.tobytes(),
+                         is_dense=False)
+
+
+def lidar_message(header: m.Header, sensor: ActorInfo, lidar, semantic: bool) -> m.PointCloud2:
+    """The PointCloud2 CARLA publishes for this LiDAR's measurement."""
+    if not semantic:
+        channels = int(_float_attribute(sensor, "channels", len(lidar.points_per_channel)))
+        if uses_extended_lidar(sensor, channels):
+            clockwise, start, end = azimuth_range(sensor)
+            return extended_point_cloud(
+                header, bytes(lidar.raw_data), lidar.points_per_channel, channels,
+                _float_attribute(sensor, "upper_fov", 10.0),
+                _float_attribute(sensor, "lower_fov", -30.0), clockwise, start, end)
+    return point_cloud(header, bytes(lidar.raw_data), semantic)
+
+
 @dataclass
 class _Published:
     base: str
     frame_id: str
     parent_frame: str
+    overridden: bool = False  # ros_topic_name set the base
+    tf: bool = True  # ros_publish_tf
 
 
 class RosBridge:
@@ -163,9 +296,12 @@ class RosBridge:
         they come with the frame's snapshot, after enable_for_ros)."""
         chain = parent_chain(scene, sensor)
         name = ros_name(sensor)
-        base = "/carla/" + (chain + "/" if chain else "") + name
+        override = topic_override(sensor)
+        base = override or "/carla/" + (chain + "/" if chain else "") + name
+        frame_id = sensor.attributes.get("ros_frame_id", "") or name
+        tf = _is_true(sensor.attributes.get("ros_publish_tf", "true"))
         # CARLA's ParentFrameOrMap(BuildParentChain(actor)): the whole chain
-        return _Published(base, name, chain or "map")
+        return _Published(base, frame_id, chain or "map", bool(override), tf)
 
     def _publisher(self, topic: str, msg_type):
         pub = self._publishers.get(topic)
@@ -190,10 +326,11 @@ class RosBridge:
                 self._publisher(p.base + "/camera_info", m.CameraInfo).publish(
                     camera_info(header, img.width, img.height, img.fov))
             elif kind in ("lidar", "semantic_lidar"):
-                lidar = getattr(data, kind)
-                self._publisher(p.base + "/point_cloud", m.PointCloud2).publish(
-                    point_cloud(header, bytes(lidar.raw_data), kind == "semantic_lidar"))
-            if self.publish_tf:
+                # a ros_topic_name LiDAR topic is used verbatim, without /point_cloud
+                topic = p.base if p.overridden else p.base + "/point_cloud"
+                self._publisher(topic, m.PointCloud2).publish(
+                    lidar_message(header, sensor, getattr(data, kind), kind == "semantic_lidar"))
+            if self.publish_tf and p.tf:
                 self._publish_tf(scene, sensor, p, header, Transform.from_proto(data.transform))
             if self.publish_clock and scene.frame != self._last_clock_frame:
                 self._last_clock_frame = scene.frame

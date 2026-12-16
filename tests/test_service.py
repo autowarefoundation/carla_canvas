@@ -13,8 +13,9 @@ from carla_canvas.lidar import SEMANTIC_DTYPE
 from carla_canvas.renderer import CameraFrame, Renderer
 from carla_canvas.renderers.primitives import PrimitiveRenderer
 from carla_canvas.ros import messages as m
-from carla_canvas.ros.bridge import (carla_to_ros_transform, parent_chain, resolved_ros_name,
-                                     ros_name)
+from carla_canvas.ros.bridge import (EXTENDED_LIDAR_DTYPE, carla_to_ros_transform,
+                                     extended_point_cloud, lidar_azimuth, parent_chain,
+                                     resolved_ros_name, ros_name, topic_override)
 from carla_canvas.scene import ActorInfo, CityObjectLabel, Scene
 from carla_canvas.server.service import PROTOCOL_VERSION
 from carla_canvas.v1 import renderer_pb2 as pb
@@ -179,6 +180,81 @@ def test_ros_topics_like_carla(make_server):
     stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=False))
     stub.Render(snapshot_request(5, poses(), sensors=[(CAMERA, False)]))
     assert len(msgs["/carla/hero/front/image"]) == 1
+
+
+def test_ros_topics_like_carla_1_0(make_server):
+    """CARLA 1.0's ros_topic_name / ros_frame_id / ros_publish_tf and its
+    extended (Autoware PointXYZIRCAEDT) ray-cast LiDAR layout."""
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    stub.LoadWorld(pb.LoadWorldRequest(map_name="Carla/Maps/Town01", episode_id=3))
+    stub.SpawnSensor(pb.SpawnSensorRequest(sensor=actor(
+        CAMERA, "sensor.camera.rgb", VEHICLE, image_size_x=40, image_size_y=20, fov=90,
+        ros_name="camera0/camera_optical_link", ros_topic_name="/sensing/camera/camera0",
+        ros_frame_id="", ros_publish_tf="false")))
+    stub.SpawnSensor(pb.SpawnSensorRequest(sensor=actor(
+        LIDAR, "sensor.lidar.ray_cast", VEHICLE, channels=8, range=60, points_per_second=8000,
+        upper_fov=0, lower_fov=-30, dropoff_general_rate=0, dropoff_intensity_limit=0,
+        ros_name="velodyne_top", ros_topic_name="sensing/lidar/top/pointcloud_raw_ex",
+        ros_frame_id="lidar_top_link", azimuth_direction="counterclockwise",
+        azimuth_range_start=-180, azimuth_range_end=180)))
+    stub.SpawnSensor(pb.SpawnSensorRequest(sensor=actor(
+        SEM, "sensor.lidar.ray_cast_semantic", VEHICLE, channels=4, range=60,
+        points_per_second=4000, upper_fov=0, lower_fov=-20,
+        ros_topic_name="sensor.lidar.ray_cast_semantic", azimuth_direction="counterclockwise")))
+    for sensor_id in (CAMERA, LIDAR, SEM):
+        stub.EnableForRos(pb.EnableForRosRequest(sensor_id=sensor_id, enabled=True))
+    r = stub.Render(snapshot_request(4, poses(), new=new_actors(),
+                                     sensors=[(CAMERA, False), (LIDAR, True), (SEM, False)]))
+    msgs = service.ros.transport.messages
+    image = msgs["/sensing/camera/camera0/image"][0]
+    assert image.header.frame_id == "camera0/camera_optical_link" and image.width == 40
+    assert msgs["/sensing/camera/camera0/camera_info"][0].k[0] == pytest.approx(20.0)
+    assert "/carla/hero/camera0/camera_optical_link/image" not in msgs
+    # a ros_topic_name LiDAR topic is verbatim (the leading "/" added), in the extended layout
+    cloud = msgs["/sensing/lidar/top/pointcloud_raw_ex"][0]
+    assert cloud.header.frame_id == "lidar_top_link"
+    assert cloud.point_step == 32 and [f.name for f in cloud.fields] == [
+        "x", "y", "z", "intensity", "return_type", "channel", "azimuth", "elevation", "distance",
+        "time_stamp"]
+    assert [(f.offset, f.datatype) for f in cloud.fields] == [
+        (0, 7), (4, 7), (8, 7), (12, 2), (13, 2), (14, 4), (16, 7), (20, 7), (24, 7), (28, 6)]
+    pts = np.frombuffer(bytes(cloud.data), EXTENDED_LIDAR_DTYPE)
+    raw = next(d for d in r.measurements if d.sensor_id == LIDAR).lidar
+    xyzi = np.frombuffer(raw.raw_data, "<f4").reshape(-1, 4)
+    assert len(pts) == len(xyzi) > 0
+    np.testing.assert_allclose(pts["y"], -xyzi[:, 1])
+    np.testing.assert_allclose(pts["distance"], np.linalg.norm(xyzi[:, :3], axis=1), rtol=1e-6)
+    channels = np.repeat(np.arange(8), list(raw.points_per_channel))
+    np.testing.assert_array_equal(pts["channel"], channels)
+    np.testing.assert_allclose(pts["elevation"], np.radians(-30.0 / 7 * channels), atol=1e-6)
+    assert not pts["time_stamp"].any() and not pts["return_type"].any()
+    # semantic LiDAR keeps its layout; ros_topic_name at its default (the blueprint id) is unset
+    sem = msgs[f"/carla/hero/ray_cast_semantic{SEM}/point_cloud"][0]
+    assert sem.point_step == 24
+    # ros_publish_tf false: the camera stays out of /tf, the LiDAR is in it under its frame id
+    children = {t.child_frame_id for msg in msgs["/tf"] for t in msg.transforms}
+    assert "lidar_top_link" in children and "camera0/camera_optical_link" not in children
+
+
+def test_extended_lidar_conversions():
+    # intensity [0, 1] to uint8 with rounding, channel-major channels, elevations top first
+    raw = np.array([[1, 1, 0, 0.0], [1, -1, 0, 0.5], [0, 0, 2, 1.5]], "<f4").tobytes()
+    cloud = extended_point_cloud(m.Header(m.Time(1, 2), "top"), raw, [2, 1], 2, 10.0, -10.0)
+    pts = np.frombuffer(bytes(cloud.data), EXTENDED_LIDAR_DTYPE)
+    assert pts["intensity"].tolist() == [0, 128, 255]
+    assert pts["channel"].tolist() == [0, 0, 1]
+    np.testing.assert_allclose(pts["elevation"], np.radians([10, 10, -10]), atol=1e-6)
+    # y negated into ROS: CARLA (1, 1) is ROS (1, -1), at azimuth -45 degrees (counter-clockwise)
+    np.testing.assert_allclose(pts["azimuth"][:2], np.radians([-45, 45]), atol=1e-6)
+    x, y = np.array([1, 0, -1], np.float32), np.array([-1, -1, 0], np.float32)
+    start, end = np.float32(0.0), np.float32(2 * math.pi)
+    # clockwise in [0, 360): (1, -1) is 45 degrees, (0, -1) is 90 and (-1, 0) is 180
+    np.testing.assert_allclose(lidar_azimuth(x, y, True, start, end), np.radians([45, 90, 180]),
+                               atol=1e-6)
+    assert topic_override(ActorInfo(1, "sensor.camera.rgb", attributes={
+        "ros_topic_name": "sensing/camera/front"})) == "/sensing/camera/front"
+    assert topic_override(ActorInfo(1, "sensor.camera.rgb", attributes={
+        "ros_topic_name": "sensor.camera.rgb"})) == ""
 
 
 def test_ros_name_and_transform_conventions():

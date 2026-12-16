@@ -29,6 +29,39 @@ so no renderer implements DDS and nodes cannot tell the difference.
 * Stamps are simulation time (`elapsed_seconds`).
 * PointCloud2: height 1, little endian, `is_dense` false.
 
+## CARLA 1.0
+
+CARLA 1.0 (UE 5.8) adds blueprint attributes for stacks such as Autoware
+([ros2_native_sensors.md](https://github.com/carla-simulator/carla/blob/ue58-dev/Docs/ros2_native_sensors.md));
+carla_canvas follows them for the sensors it renders:
+
+| attribute | effect |
+|---|---|
+| `ros_topic_name` | replaces `/carla/<parents>/<name>` (a leading `/` is added if missing); cameras still get `/image` and `/camera_info` under it, LiDARs publish on it verbatim, without `/point_cloud`. Unset when empty or the blueprint id (its default) |
+| `ros_frame_id` | the messages' `frame_id` and the TF child frame, instead of the name (empty: the name) |
+| `ros_publish_tf` | `false` keeps the sensor out of `/tf` |
+
+* A CARLA 1.0 server publishes a ray-cast LiDAR with two channels or more in
+  Autoware's PointXYZIRCAEDT layout (32 bytes: x, y, z float32; intensity,
+  return_type uint8; channel uint16; azimuth, elevation, distance float32;
+  time_stamp uint32), so carla_canvas does too when the sensor is a CARLA 1.0
+  one (its blueprint has `azimuth_direction`): intensity [0, 1] scaled to
+  0–255, return_type 0, the channel from the per-channel point counts, the
+  channel's elevation spaced uniformly from `upper_fov` to `lower_fov`,
+  distance and azimuth from the point in ROS's frame (`azimuth_direction`,
+  `azimuth_range_start`, `azimuth_range_end`), time_stamp 0. The semantic
+  LiDAR keeps its layout. `ros_full_scan` (whole rotations, per-point
+  times) is not reproduced: each frame is published as rendered.
+* CARLA 1.0 publishes every sensor that has a ROS 2 publisher from its spawn,
+  `enable_for_ros()` or not (the project setting "ROS2 Topics Visible On
+  Startup"). When the plugin claims a sensor it turns the server's own output
+  of it off (`disable_for_ros()` on the server, once), so the topic has one
+  publisher, carla_canvas; on earlier servers this changes nothing. The
+  claimed sensor is published by carla_canvas after the program's
+  `enable_for_ros()`, as before.
+* The server keeps publishing `/clock`; set `ros.publish_clock: false` to
+  leave it the only publisher.
+
 ## Transports
 
 | `ros.backend` | |
