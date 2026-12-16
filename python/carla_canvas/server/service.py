@@ -184,16 +184,21 @@ class RendererService(pb_grpc.RendererServicer):
     def render(self, request) -> pb.RenderResponse:
         if not self.world_loaded:
             raise RenderError(grpc.StatusCode.FAILED_PRECONDITION, "LoadWorld first")
+        if request.snapshot.id != self.scene.episode_id:
+            # A late call of another episode, or a renderer another client moved to another
+            # episode: nothing is touched, and the client loads its world again.
+            raise RenderError(grpc.StatusCode.FAILED_PRECONDITION,
+                              f"the renderer has episode {self.scene.episode_id} loaded, not "
+                              f"{request.snapshot.id} (LoadWorld first)")
         frame = request.snapshot.timestamp.frame
-        if request.snapshot.id == self.scene.episode_id and frame < self.newest_frame:
+        if frame < self.newest_frame:
             # An older frame than one rendered already: another client's asynchronous call
             # that came after the ticking client's. The scene does not go back (a renderer
             # with state, such as a world model, would see time run backwards); the actors
             # it brings are kept, and its sensors are served at the scene's frame below.
             self._apply_actor_changes(request)
         else:
-            if request.snapshot.id == self.scene.episode_id:
-                self.newest_frame = frame
+            self.newest_frame = frame
             self.scene.apply(request)
         response = pb.RenderResponse()
         wanted = [(r.sensor_id, r.deliver) for r in request.sensors]

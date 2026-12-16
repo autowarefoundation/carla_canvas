@@ -26,7 +26,7 @@ VEHICLE, CAMERA, LIDAR, SEM = 10, 11, 12, 13
 
 
 def setup_world(stub):
-    stub.LoadWorld(pb.LoadWorldRequest(map_name="Carla/Maps/Town01", episode_id=3))
+    stub.LoadWorld(pb.LoadWorldRequest(map_name="Carla/Maps/Town01", episode_id=1))
     stub.SpawnSensor(pb.SpawnSensorRequest(sensor=actor(
         CAMERA, "sensor.camera.depth", VEHICLE, image_size_x=40, image_size_y=20, fov=90,
         ros_name="front")))
@@ -117,7 +117,7 @@ def test_a_second_client_of_the_episode_keeps_the_firsts_sensors(make_server):
     stub.LoadWorld(pb.LoadWorldRequest(map_name="Carla/Maps/X", episode_id=2))
     assert renderer.world is not world and service.sensors == {}
     with pytest.raises(grpc.RpcError) as e:
-        stub.Render(snapshot_request(2, {CAMERA: Transform()}, sensors=[(CAMERA, True)]))
+        stub.Render(snapshot_request(2, {CAMERA: Transform()}, sensors=[(CAMERA, True)], episode=2))
     assert e.value.code() == grpc.StatusCode.NOT_FOUND
 
 
@@ -183,7 +183,7 @@ def test_ros_topics_like_carla(make_server):
     assert len(msgs["/carla/hero/front/image"]) == 1
 
 
-EPISODE = 3  # setup_world's
+EPISODE = 1  # setup_world's
 
 
 def _owner_frame(frame, sensors=(), new=(), extra=None):
@@ -253,15 +253,20 @@ def test_an_older_frame_does_not_take_the_scene_back(make_server):
     assert 30 in service.scene.actors  # the actors it brought are kept
 
 
-def test_another_episodes_frame_does_not_move_the_watermark(make_server):
+def test_another_episodes_frame_is_refused(make_server):
+    """A late call of another episode touches nothing (scene, watermark, sensors) and fails
+    as a renderer that lost the client's state does: the plugin loads its world again."""
     stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
     setup_world(stub)
     stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=True))
     old = _ros_frame(1000, new=new_actors())
-    old.snapshot.id = EPISODE - 1  # a late call of the previous episode
-    stub.Render(old)
-    assert service.newest_frame == -1
-    stub.Render(_ros_frame(1))
+    old.snapshot.id = EPISODE + 1
+    with pytest.raises(grpc.RpcError) as e:
+        stub.Render(old)
+    assert e.value.code() == grpc.StatusCode.FAILED_PRECONDITION
+    assert service.newest_frame == -1 and service.scene.frame == 0 and not service.scene.states
+    assert "/carla/hero/front/image" not in service.ros.transport.messages
+    stub.Render(_ros_frame(1, new=new_actors()))
     assert service.newest_frame == 1 and service.scene.frame == 1
 
 
@@ -353,7 +358,7 @@ def test_ros_topics_like_carla_1_0(make_server):
     """CARLA 1.0's ros_topic_name / ros_frame_id / ros_publish_tf and its
     extended (Autoware PointXYZIRCAEDT) ray-cast LiDAR layout."""
     stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
-    stub.LoadWorld(pb.LoadWorldRequest(map_name="Carla/Maps/Town01", episode_id=3))
+    stub.LoadWorld(pb.LoadWorldRequest(map_name="Carla/Maps/Town01", episode_id=1))
     stub.SpawnSensor(pb.SpawnSensorRequest(sensor=actor(
         CAMERA, "sensor.camera.rgb", VEHICLE, image_size_x=40, image_size_y=20, fov=90,
         ros_name="camera0/camera_optical_link", ros_topic_name="/sensing/camera/camera0",
