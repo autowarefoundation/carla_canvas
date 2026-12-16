@@ -23,6 +23,8 @@ namespace carla_canvas {
   X(tsc_actor_get_parent)             \
   X(tsc_actor_get_bounding_box)       \
   X(tsc_actor_get_world)              \
+  X(tsc_actor_as_sensor)              \
+  X(tsc_sensor_disable_for_ros)       \
   X(tsc_world_get_id)                 \
   X(tsc_world_get_map)                \
   X(tsc_map_get_name)                 \

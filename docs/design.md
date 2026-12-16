@@ -70,7 +70,9 @@ sensor:
   (`NOT_FOUND`) -- fails that frame; the plugin then loads the world, spawns
   its sensors and sends the actors again with the next frame.
 * `enable_for_ros()` / `disable_for_ros()` / `is_enabled_for_ros()` go to the
-  plugin and the renderer (`EnableForRos`), not to the server.
+  plugin and the renderer (`EnableForRos`), not to the server. When it claims
+  a sensor, the plugin turns the server's own ROS 2 output of it off once
+  (CARLA 1.0 publishes every sensor from its spawn; see ros2.md).
 
 A failure (no renderer, a sensor type the renderer cannot draw) fails the
 `listen()` with `CarlaError` and the plugin's message.
