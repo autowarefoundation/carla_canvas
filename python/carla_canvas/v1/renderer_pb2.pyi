@@ -226,16 +226,18 @@ class SensorRequest(_message.Message):
     def __init__(self, sensor_id: _Optional[int] = ..., deliver: _Optional[bool] = ...) -> None: ...
 
 class RenderRequest(_message.Message):
-    __slots__ = ("snapshot", "new_actors", "removed_actors", "sensors")
+    __slots__ = ("snapshot", "new_actors", "removed_actors", "sensors", "ros_sensors")
     SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
     NEW_ACTORS_FIELD_NUMBER: _ClassVar[int]
     REMOVED_ACTORS_FIELD_NUMBER: _ClassVar[int]
     SENSORS_FIELD_NUMBER: _ClassVar[int]
+    ROS_SENSORS_FIELD_NUMBER: _ClassVar[int]
     snapshot: WorldSnapshot
     new_actors: _containers.RepeatedCompositeFieldContainer[Actor]
     removed_actors: _containers.RepeatedScalarFieldContainer[int]
     sensors: _containers.RepeatedCompositeFieldContainer[SensorRequest]
-    def __init__(self, snapshot: _Optional[_Union[WorldSnapshot, _Mapping]] = ..., new_actors: _Optional[_Iterable[_Union[Actor, _Mapping]]] = ..., removed_actors: _Optional[_Iterable[int]] = ..., sensors: _Optional[_Iterable[_Union[SensorRequest, _Mapping]]] = ...) -> None: ...
+    ros_sensors: bool
+    def __init__(self, snapshot: _Optional[_Union[WorldSnapshot, _Mapping]] = ..., new_actors: _Optional[_Iterable[_Union[Actor, _Mapping]]] = ..., removed_actors: _Optional[_Iterable[int]] = ..., sensors: _Optional[_Iterable[_Union[SensorRequest, _Mapping]]] = ..., ros_sensors: _Optional[bool] = ...) -> None: ...
 
 class RenderResponse(_message.Message):
     __slots__ = ("measurements",)

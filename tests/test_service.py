@@ -19,6 +19,7 @@ from carla_canvas.ros.bridge import (EXTENDED_LIDAR_DTYPE, carla_to_ros_transfor
 from carla_canvas.scene import ActorInfo, CityObjectLabel, Scene
 from carla_canvas.server.service import PROTOCOL_VERSION
 from carla_canvas.v1 import renderer_pb2 as pb
+from carla_canvas.v1 import renderer_pb2_grpc as pb_grpc
 from conftest import actor, snapshot_request
 
 VEHICLE, CAMERA, LIDAR, SEM = 10, 11, 12, 13
@@ -180,6 +181,119 @@ def test_ros_topics_like_carla(make_server):
     stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=False))
     stub.Render(snapshot_request(5, poses(), sensors=[(CAMERA, False)]))
     assert len(msgs["/carla/hero/front/image"]) == 1
+
+
+def _ros_frame(frame, new=(), sensors=(), extra=None):
+    """A ticking client's Render: ros_sensors, maybe none of its own sensors."""
+    r = snapshot_request(frame, {**poses(), **(extra or {})}, new=new, sensors=sensors)
+    r.ros_sensors = True
+    return r
+
+
+def test_a_ticking_client_renders_another_clients_ros_sensors(make_server):
+    """One program owns a ROS-enabled camera and never ticks (its renders are asynchronous);
+    another ticks the world with no sensor of its own: its Render (ros_sensors) renders
+    the camera in its frame, once."""
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    setup_world(stub)  # the owner's sensors
+    stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=True))
+    msgs = service.ros.transport.messages
+    stub.Render(_ros_frame(4, new=new_actors()))
+    assert len(msgs["/carla/hero/front/image"]) == 1
+    assert msgs["/carla/hero/front/image"][0].header.stamp == m.Time(0, 200_000_000)
+    assert f"/carla/hero/ray_cast{LIDAR}/point_cloud" not in msgs  # no ROS output asked for it
+    # the owner's own asynchronous Render of that frame: rendered already, not again
+    r = stub.Render(snapshot_request(4, poses(), sensors=[(CAMERA, False)]))
+    assert len(r.measurements) == 0 and len(msgs["/carla/hero/front/image"]) == 1
+    # without ros_sensors (an older client): the camera is not rendered for it
+    stub.Render(snapshot_request(5, poses()))
+    assert len(msgs["/carla/hero/front/image"]) == 1
+    stub.Render(_ros_frame(6))
+    assert len(msgs["/carla/hero/front/image"]) == 2
+
+
+def test_ros_sensors_follow_sensor_tick(make_server):
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    setup_world(stub)
+    stub.SpawnSensor(pb.SpawnSensorRequest(sensor=actor(
+        14, "sensor.camera.rgb", VEHICLE, image_size_x=40, image_size_y=20, fov=90,
+        ros_name="slow", sensor_tick=0.2)))
+    stub.EnableForRos(pb.EnableForRosRequest(sensor_id=14, enabled=True))
+    rendered = []
+    for frame in range(4, 13):  # 0.05 s apart: 0.2 s ... 0.6 s
+        stub.Render(_ros_frame(frame, new=new_actors() if frame == 4 else (),
+                               extra={14: Transform((1.5, 0, 0.6))}))
+        rendered.append(len(service.ros.transport.messages.get("/carla/hero/slow/image", [])))
+    # the plugin's rule: due unless sensor_tick has not elapsed since the last measurement
+    assert rendered == [1, 1, 1, 1, 2, 2, 2, 2, 3]
+
+
+def test_an_older_frame_does_not_take_the_scene_back(make_server):
+    """A late asynchronous call for a frame older than one rendered already: the scene and
+    the renderer stay at the newer frame; a listener gets the latest measurement."""
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    setup_world(stub)
+    stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=True))
+    stub.Render(_ros_frame(5, new=new_actors()))
+    late = stub.Render(snapshot_request(4, poses(), new=[actor(30, "vehicle.late", extent=(2, 1, 1))],
+                                        sensors=[(CAMERA, True)]))
+    assert service.scene.frame == 5 and service.newest_frame == 5
+    assert [d.frame for d in late.measurements] == [5]  # the latest, not a frame-4 render
+    assert len(service.ros.transport.messages["/carla/hero/front/image"]) == 1
+    assert 30 in service.scene.actors  # the actors it brought are kept
+
+
+class _ThreadRecorder(PrimitiveRenderer):
+    """Records the threads the renderer is called on."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.threads = set()
+
+    def load_world(self, world):
+        import threading
+
+        self.threads.add(threading.get_ident())
+        super().load_world(world)
+
+    def render_camera(self, view):
+        import threading
+
+        self.threads.add(threading.get_ident())
+        time.sleep(0.01)  # long enough for the calls to overlap
+        return super().render_camera(view)
+
+
+def test_the_renderer_is_called_on_one_thread_whichever_client_calls(make_server):
+    """Two programs call at once (one ticking with ros_sensors, one rendering its own
+    sensor): every renderer call runs on the same thread, as GPU contexts need."""
+    import threading
+
+    renderer = _ThreadRecorder()
+    stub, service = make_server(renderer, ros_backend="memory")
+    other = pb_grpc.RendererStub(grpc.insecure_channel(service.config.endpoint))
+    setup_world(stub)
+    stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=True))
+    stub.Render(_ros_frame(4, new=new_actors()))
+    errors = []
+
+    def call(client, request):
+        try:
+            client.Render(request)
+        except grpc.RpcError as e:  # pragma: no cover - reported below
+            errors.append(e)
+
+    threads = []
+    for frame in range(5, 15):
+        threads.append(threading.Thread(target=call, args=(stub, _ros_frame(frame))))
+        threads.append(threading.Thread(target=call, args=(other, snapshot_request(frame, poses(),
+                                                                                  sensors=[(CAMERA, True)]))))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors and len(renderer.threads) == 1
+    assert threading.get_ident() not in renderer.threads
 
 
 def test_ros_topics_like_carla_1_0(make_server):

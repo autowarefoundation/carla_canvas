@@ -23,7 +23,7 @@ CARLA API through typesafe_carla, stays as it is. Three constraints shape it:
 |---|---|---|
 | sensor source C ABI | typesafe_carla (ABI 5.3; 5.4 in typesafe-carla 0.9.0) | lets a plugin take over sensors' streams and ROS calls; builds LibCarla `Image` / `LidarMeasurement` objects from bytes |
 | client plugin | `native/src/plugin.cpp` → `libcarla_canvas_plugin.so` | reads the configuration, claims sensors, collects the world state, calls the renderer, queues measurements |
-| protocol | `proto/carla_canvas/v1/renderer.proto` | CARLA-shaped messages and the `Renderer` service (protocol version 2: `LoadWorld` carries the map's OpenDRIVE) |
+| protocol | `proto/carla_canvas/v1/renderer.proto` | CARLA-shaped messages and the `Renderer` service (protocol version 3: `LoadWorld` carries the map's OpenDRIVE (2); `RenderRequest.ros_sensors` renders every client's due ROS sensors (3)) |
 | renderer service | `carla_canvas.server` | the protocol over a `Renderer`: scene, sensor models, encodings, LiDAR, ROS |
 | renderers | `carla_canvas.renderers`, splatsim | splatsim (3DGS for real use, in splatsim's repository); reference and test renderers `gaussian_splatting` and `primitives`; or a user class |
 | ROS 2 bridge | `carla_canvas.ros` | CARLA's topics over CycloneDDS or rclpy |
@@ -98,6 +98,22 @@ world.tick() ─▶ server ─▶ frame N
   for ticks (`World.wait_for_tick`) and renders each new frame; with
   `World.tick()` both paths see the same frames and each frame is rendered
   once.
+* **Another program's sensors** (protocol 3): every Render carries
+  `ros_sensors`, and the renderer then also renders the sensors whose ROS 2
+  output is on that are due in the frame, whichever client spawned them. A
+  program that ticks sends its frame's Render even with no sensor of its own,
+  so its tick holds until those are rendered. This is how a sensor of a
+  program that does not tick stays in lockstep: e.g. Autoware's
+  `autoware_carla_interface_v2` owns the sensors and enables their ROS output
+  while `autoware_carla_scenario` ticks; with the same configuration loaded
+  in both (`canvas.config` for the scenario), the scenario's tick waits for
+  the interface's cameras. Without it, that program's sensors are rendered by
+  its asynchronous thread only, as fast as the renderer allows, while the
+  world runs on.
+* The renderer renders a sensor once per frame, whichever call asks first, and
+  never goes back: a call for an older frame than one rendered already (a late
+  asynchronous call) changes nothing in the scene; a listener gets the
+  sensor's latest measurement.
 * **Due sensors**: every frame unless the blueprint's `sensor_tick` has not
   elapsed since the sensor's last measurement.
 * **deliver**: a sensor with ROS enabled but no `listen()` is rendered for ROS

@@ -152,7 +152,7 @@ message GetInfoRequest {}
 message RendererInfo {
   string name = 1;  // e.g. "gaussian_splatting"
   string version = 2;
-  uint32 protocol_version = 3;  // 2
+  uint32 protocol_version = 3;  // 3
   repeated string sensor_types = 4;  // blueprint ids, e.g. "sensor.camera.rgb"
 }
 
@@ -199,6 +199,14 @@ message RenderRequest {
   repeated Actor new_actors = 2;  // appeared since the previous call
   repeated uint32 removed_actors = 3;  // gone since the previous call
   repeated SensorRequest sensors = 4;  // due in this frame
+  // Also render, in this frame, the sensors whose ROS 2 output is on that are
+  // due (sensor_tick) and in the snapshot, whichever client spawned them, as
+  // ROS output only. A program that ticks the world sends it so that its tick
+  // holds the frame until those are rendered, including the sensors of another
+  // program that does not tick (e.g. autoware_carla_interface_v2 beside
+  // autoware_carla_scenario), which otherwise only render asynchronously. A
+  // sensor rendered once for a frame is not rendered again. Protocol 3.
+  bool ros_sensors = 5;
 }
 
 message RenderResponse {
