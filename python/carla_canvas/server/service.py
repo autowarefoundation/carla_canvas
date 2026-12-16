@@ -184,10 +184,17 @@ class RendererService(pb_grpc.RendererServicer):
     def render(self, request) -> pb.RenderResponse:
         if not self.world_loaded:
             raise RenderError(grpc.StatusCode.FAILED_PRECONDITION, "LoadWorld first")
-        if request.snapshot.timestamp.frame < self.newest_frame:
-            return self._stale(request)
-        self.newest_frame = request.snapshot.timestamp.frame
-        self.scene.apply(request)
+        frame = request.snapshot.timestamp.frame
+        if request.snapshot.id == self.scene.episode_id and frame < self.newest_frame:
+            # An older frame than one rendered already: another client's asynchronous call
+            # that came after the ticking client's. The scene does not go back (a renderer
+            # with state, such as a world model, would see time run backwards); the actors
+            # it brings are kept, and its sensors are served at the scene's frame below.
+            self._apply_actor_changes(request)
+        else:
+            if request.snapshot.id == self.scene.episode_id:
+                self.newest_frame = frame
+            self.scene.apply(request)
         response = pb.RenderResponse()
         wanted = [(r.sensor_id, r.deliver) for r in request.sensors]
         if request.ros_sensors:
@@ -197,11 +204,13 @@ class RendererService(pb_grpc.RendererServicer):
         for sensor_id, deliver in wanted:
             sensor = self._sensor(sensor_id)
             last = sensor.last
-            if last is not None and (last.frame, last.timestamp) == (self.scene.frame,
-                                                                     self.scene.elapsed_seconds):
-                # a retried frame (after a failure or a client deadline), or one
-                # another client's call rendered already: the same measurement,
-                # published once
+            if last is not None and ((last.frame, last.timestamp) == (self.scene.frame,
+                                                                      self.scene.elapsed_seconds)
+                                     or not self._due(sensor)):
+                # a retried frame (after a failure or a client deadline), one another
+                # client's call rendered already, or one before the sensor's sensor_tick
+                # elapsed since its last measurement (another client's call rendered it):
+                # the latest measurement, published once
                 if deliver:
                     response.measurements.add().CopyFrom(last)
                 continue
@@ -213,43 +222,31 @@ class RendererService(pb_grpc.RendererServicer):
                 self.ros.publish(self.scene, sensor.info, data)
         return response
 
-    def _stale(self, request) -> pb.RenderResponse:
-        """An older frame than one rendered already: another client's asynchronous call that
-        came after the ticking client's. The scene does not go back (a renderer with state,
-        such as a world model, would see time run backwards); the actors it brings are kept,
-        and a listener gets its sensor's latest measurement."""
+    def _apply_actor_changes(self, request) -> None:
         for a in request.new_actors:
             self.scene.add_actor(ActorInfo.from_proto(a))
         for actor_id in request.removed_actors:
             self.scene.actors.pop(actor_id, None)
             self.scene.states.pop(actor_id, None)
-        response = pb.RenderResponse()
-        for r in request.sensors:
-            last = self._sensor(r.sensor_id).last
-            if r.deliver and last is not None:
-                response.measurements.add().CopyFrom(last)
-        return response
+
+    def _due(self, sensor: SensorRuntime) -> bool:
+        """Every frame unless the sensor's sensor_tick has not elapsed since its last
+        measurement (the plugin's rule, applied here too: another client's call may have
+        rendered the sensor since)."""
+        if sensor.last is None:
+            return True
+        try:
+            tick = max(0.0, float(sensor.info.attributes.get("sensor_tick", 0.0) or 0.0))
+        except ValueError:
+            tick = 0.0
+        return tick <= 0.0 or self.scene.elapsed_seconds - sensor.last.timestamp + 1e-9 >= tick
 
     def _ros_sensors_due(self) -> list[int]:
-        """The sensors with ROS 2 output on that are in this frame's snapshot and due: every
-        frame unless their sensor_tick has not elapsed since their last measurement (the
-        plugin's rule)."""
+        """The sensors with ROS 2 output on that are in this frame's snapshot and due."""
         if self.ros is None:
             return []
-        due = []
-        for sensor_id, sensor in self.sensors.items():
-            if not self.ros.is_enabled(sensor_id) or sensor_id not in self.scene.states:
-                continue
-            try:
-                tick = max(0.0, float(sensor.info.attributes.get("sensor_tick", 0.0) or 0.0))
-            except ValueError:
-                tick = 0.0
-            last = sensor.last
-            if last is not None and tick > 0.0 and \
-                    self.scene.elapsed_seconds - last.timestamp + 1e-9 < tick:
-                continue
-            due.append(sensor_id)
-        return due
+        return [sensor_id for sensor_id, sensor in self.sensors.items()
+                if self.ros.is_enabled(sensor_id) and sensor_id in self.scene.states and self._due(sensor)]
 
     def render_sensor(self, sensor: SensorRuntime, data: pb.SensorData) -> None:
         scene = self.scene

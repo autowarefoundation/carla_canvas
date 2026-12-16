@@ -183,9 +183,19 @@ def test_ros_topics_like_carla(make_server):
     assert len(msgs["/carla/hero/front/image"]) == 1
 
 
+EPISODE = 3  # setup_world's
+
+
+def _owner_frame(frame, sensors=(), new=(), extra=None):
+    """A Render of the episode setup_world loads (the sensors' owner, which may not tick)."""
+    r = snapshot_request(frame, {**poses(), **(extra or {})}, new=new, sensors=sensors)
+    r.snapshot.id = EPISODE
+    return r
+
+
 def _ros_frame(frame, new=(), sensors=(), extra=None):
     """A ticking client's Render: ros_sensors, maybe none of its own sensors."""
-    r = snapshot_request(frame, {**poses(), **(extra or {})}, new=new, sensors=sensors)
+    r = _owner_frame(frame, sensors=sensors, new=new, extra=extra)
     r.ros_sensors = True
     return r
 
@@ -203,10 +213,10 @@ def test_a_ticking_client_renders_another_clients_ros_sensors(make_server):
     assert msgs["/carla/hero/front/image"][0].header.stamp == m.Time(0, 200_000_000)
     assert f"/carla/hero/ray_cast{LIDAR}/point_cloud" not in msgs  # no ROS output asked for it
     # the owner's own asynchronous Render of that frame: rendered already, not again
-    r = stub.Render(snapshot_request(4, poses(), sensors=[(CAMERA, False)]))
+    r = stub.Render(_owner_frame(4, sensors=[(CAMERA, False)]))
     assert len(r.measurements) == 0 and len(msgs["/carla/hero/front/image"]) == 1
     # without ros_sensors (an older client): the camera is not rendered for it
-    stub.Render(snapshot_request(5, poses()))
+    stub.Render(_owner_frame(5))
     assert len(msgs["/carla/hero/front/image"]) == 1
     stub.Render(_ros_frame(6))
     assert len(msgs["/carla/hero/front/image"]) == 2
@@ -235,12 +245,56 @@ def test_an_older_frame_does_not_take_the_scene_back(make_server):
     setup_world(stub)
     stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=True))
     stub.Render(_ros_frame(5, new=new_actors()))
-    late = stub.Render(snapshot_request(4, poses(), new=[actor(30, "vehicle.late", extent=(2, 1, 1))],
-                                        sensors=[(CAMERA, True)]))
+    late = stub.Render(_owner_frame(4, new=[actor(30, "vehicle.late", extent=(2, 1, 1))],
+                                    sensors=[(CAMERA, True)]))
     assert service.scene.frame == 5 and service.newest_frame == 5
     assert [d.frame for d in late.measurements] == [5]  # the latest, not a frame-4 render
     assert len(service.ros.transport.messages["/carla/hero/front/image"]) == 1
     assert 30 in service.scene.actors  # the actors it brought are kept
+
+
+def test_another_episodes_frame_does_not_move_the_watermark(make_server):
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    setup_world(stub)
+    stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=True))
+    old = _ros_frame(1000, new=new_actors())
+    old.snapshot.id = EPISODE - 1  # a late call of the previous episode
+    stub.Render(old)
+    assert service.newest_frame == -1
+    stub.Render(_ros_frame(1))
+    assert service.newest_frame == 1 and service.scene.frame == 1
+
+
+def test_a_late_listener_still_gets_its_sensor_rendered(make_server):
+    """The ticking client's frames reach the service first every time; the owner listens to
+    a sensor without ROS output (only it asks for it): it is rendered at the scene's frame."""
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    setup_world(stub)
+    stub.Render(_ros_frame(2, new=new_actors()))
+    frames = []
+    for frame in range(3, 7):
+        stub.Render(_ros_frame(frame))
+        r = stub.Render(_owner_frame(frame - 1, sensors=[(LIDAR, True)]))
+        frames.append([d.frame for d in r.measurements])
+    assert frames == [[3], [4], [5], [6]]
+
+
+def test_a_requested_sensor_keeps_its_sensor_tick_across_clients(make_server):
+    """The ticking client rendered the camera at 0.20 s; the owner's late call (0.15 s) and
+    its call at 0.35 s get that measurement; it is rendered again at 0.40 s."""
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    setup_world(stub)
+    stub.SpawnSensor(pb.SpawnSensorRequest(sensor=actor(
+        14, "sensor.camera.rgb", VEHICLE, image_size_x=40, image_size_y=20, fov=90,
+        ros_name="slow", sensor_tick=0.2)))
+    stub.EnableForRos(pb.EnableForRosRequest(sensor_id=14, enabled=True))
+    slow = {14: Transform((1.5, 0, 0.6))}
+    stub.Render(_ros_frame(4, new=new_actors(), extra=slow))
+    stub.Render(_owner_frame(3, sensors=[(14, True)], extra=slow))
+    stub.Render(_owner_frame(7, sensors=[(14, True)], extra=slow))
+    stub.Render(_owner_frame(8, sensors=[(14, True)], extra=slow))
+    stamps = [msg.header.stamp for msg in service.ros.transport.messages["/carla/hero/slow/image"]]
+    assert stamps == [m.Time(0, 200_000_000), m.Time(0, 400_000_000)]
 
 
 class _ThreadRecorder(PrimitiveRenderer):
@@ -286,8 +340,7 @@ def test_the_renderer_is_called_on_one_thread_whichever_client_calls(make_server
     threads = []
     for frame in range(5, 15):
         threads.append(threading.Thread(target=call, args=(stub, _ros_frame(frame))))
-        threads.append(threading.Thread(target=call, args=(other, snapshot_request(frame, poses(),
-                                                                                  sensors=[(CAMERA, True)]))))
+        threads.append(threading.Thread(target=call, args=(other, _owner_frame(frame, sensors=[(CAMERA, True)]))))
     for t in threads:
         t.start()
     for t in threads:
