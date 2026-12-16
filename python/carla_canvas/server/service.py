@@ -193,7 +193,8 @@ class RendererService(pb_grpc.RendererServicer):
                               f"the renderer has episode {self.scene.episode_id} loaded, not "
                               f"{request.snapshot.id} (LoadWorld first)")
         frame = request.snapshot.timestamp.frame
-        if frame < self.newest_frame:
+        stale = frame < self.newest_frame
+        if stale:
             # An older frame than one rendered already: another client's asynchronous call
             # that came after the ticking client's. The scene does not go back (a renderer
             # with state, such as a world model, would see time run backwards); the actors
@@ -212,6 +213,11 @@ class RendererService(pb_grpc.RendererServicer):
         for sensor_id, deliver in wanted:
             sensor = self._sensor(sensor_id)
             last = sensor.last
+            if stale and sensor_id not in self.present:
+                # gone from the newest frame (its state may linger): not rendered again
+                if deliver and last is not None:
+                    response.measurements.add().CopyFrom(last)
+                continue
             if last is not None and ((last.frame, last.timestamp) == (self.scene.frame,
                                                                       self.scene.elapsed_seconds)
                                      or not self._due(sensor)):

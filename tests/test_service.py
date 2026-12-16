@@ -284,6 +284,23 @@ def test_a_sensor_gone_from_the_snapshot_is_not_rendered_for_ros(make_server):
     assert len(service.ros.transport.messages["/carla/hero/front/image"]) == 1
 
 
+@pytest.mark.parametrize("removed", [False, True])
+def test_a_late_call_does_not_render_a_sensor_gone_since(make_server, removed):
+    """The owner's call for frame 2 arrives after frame 3, where its camera is gone (and
+    maybe removed): it gets the camera's last measurement; nothing is rendered again."""
+    stub, service = make_server(PrimitiveRenderer(), ros_backend="memory")
+    setup_world(stub)
+    stub.EnableForRos(pb.EnableForRosRequest(sensor_id=CAMERA, enabled=True))
+    stub.Render(_owner_frame(1, sensors=[(CAMERA, True)], new=new_actors()))
+    gone = {k: v for k, v in poses().items() if k != CAMERA}
+    later = snapshot_request(3, gone, removed=[CAMERA] if removed else [], episode=EPISODE)
+    later.ros_sensors = True
+    stub.Render(later)
+    late = stub.Render(_owner_frame(2, sensors=[(CAMERA, True)]))
+    assert [d.frame for d in late.measurements] == [1]
+    assert len(service.ros.transport.messages["/carla/hero/front/image"]) == 1
+
+
 def test_a_late_listener_still_gets_its_sensor_rendered(make_server):
     """The ticking client's frames reach the service first every time; the owner listens to
     a sensor without ROS output (only it asks for it): it is rendered at the scene's frame."""
