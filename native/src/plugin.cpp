@@ -272,13 +272,34 @@ class Plugin {
   bool claims(tsc_actor_t *actor, uint32_t id, const std::string &type_id) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (auto it = claims_.find(id); it != claims_.end()) return it->second;
+    // turn_server_ros_off's own disable_for_ros asks again: CARLA's, so that it reaches the server
+    if (server_ros_off_ == id) return false;
     std::string role_name;
     for (const auto &[key, value] : attributes(api_, actor)) {
       if (key == "role_name") role_name = value;
     }
     const bool claimed = claims_sensor(config_, type_id, role_name);
+    if (claimed) turn_server_ros_off(actor, id);
     claims_[id] = claimed;
     return claimed;
+  }
+
+  // CARLA 1.0 publishes every sensor that has a ROS 2 publisher from its spawn on ("ROS2 Topics
+  // Visible On Startup"), whether or not the program calls enable_for_ros(); the renderer service
+  // publishes a claimed sensor instead, so the server's own output of it goes off once, when it
+  // is claimed. typesafe_carla routes a claimed sensor's disable_for_ros() to this source, so the
+  // call asks claims() again, which answers "CARLA's" for this sensor while it runs. On earlier
+  // servers (nothing published before enable_for_ros) it changes nothing.
+  void turn_server_ros_off(tsc_actor_t *actor, uint32_t id) {
+    server_ros_off_ = id;
+    Handle<tsc_sensor_t> sensor(api_);
+    tsc_status_t status = api_.tsc_actor_as_sensor(actor, sensor.out());
+    if (status == TSC_OK) status = api_.tsc_sensor_disable_for_ros(sensor.get());
+    server_ros_off_.reset();
+    if (status != TSC_OK) {
+      log("cannot turn the server's ROS 2 output of sensor " + std::to_string(id) +
+          " off: " + api_.tsc_last_error_message());
+    }
   }
 
   void start(tsc_actor_t *actor, uint32_t id) {
@@ -689,6 +710,7 @@ class Plugin {
   Config config_;
   std::recursive_mutex mutex_;
   std::map<uint32_t, bool> claims_;
+  std::optional<uint32_t> server_ros_off_;  // the sensor turn_server_ros_off is turning off
   std::map<uint32_t, SensorState> sensors_;
   std::set<uint32_t> known_actors_;
   std::optional<uint64_t> episode_;
