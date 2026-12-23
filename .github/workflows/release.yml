@@ -142,9 +142,13 @@ jobs:
           # Both or neither: a main bump without its tag could not be re-run.
           git push --atomic origin "HEAD:main" "refs/tags/${TAG}"
 
-      # A draft until `github-release` publishes it, after PyPI.
+      # A draft until `github-release` publishes it, after PyPI. The tag is
+      # already pushed, so a failure here must not stop the build: a re-run
+      # would find the tag and fail, and `github-release` creates a missing
+      # release anyway.
       - name: Draft the GitHub release with generated notes
         if: steps.pr.outputs.bump != 'none'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.bump.outputs.tag }}
@@ -257,6 +261,9 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: ${{ needs.resolve.outputs.index == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
+          # A re-run after a partial upload (some files in, the rest not)
+          # uploads what is missing instead of failing on the files already there.
+          skip-existing: true
 
   # Publishes the GitHub release once PyPI has the version: the auto-release
   # path drafted it in `release`; a hand-cut tag gets one here.
